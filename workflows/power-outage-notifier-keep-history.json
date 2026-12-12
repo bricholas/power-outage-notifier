@@ -1,0 +1,770 @@
+{
+  "name": "Power Outage Notifier",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 4
+            }
+          ]
+        }
+      },
+      "id": "4dfdd0b2-487a-4f3a-a842-1dae81062fa0",
+      "name": "Schedule Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.4,
+      "position": [
+        0,
+        16
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "return [\n  {\n    json: {\n      posts: $input.all().map((item, index) => {\n        const data = item.json;\n\n        // Some Apify results are shared posts.\n        // The actual advisory text may be inside sharedPost.\n        const actualPost = data.sharedPost || data;\n\n        // Get media from either the actual/shared post\n        const media =\n          actualPost.media ||\n          data.media ||\n          actualPost.attachments ||\n          data.attachments ||\n          [];\n\n        // ==================================================\n        // GET ONLY THE FIRST PHOTO PER POST\n        // ==================================================\n        const photos = Array.isArray(media)\n          ? media\n              .filter(m =>\n                m?.__typename === \"Photo\" ||\n                m?.__isMedia === \"Photo\"\n              )\n              .slice(0, 1) // LIMIT TO 1 IMAGE PER POST\n              .map(m => ({\n                image_url:\n                  m?.image?.uri ||\n                  m?.thumbnail ||\n                  \"\",\n              }))\n          : [];\n\n        return {\n          // Post number\n          post_number: index + 1,\n\n          // Post ID\n          post_id:\n            actualPost.postId ||\n            data.postId ||\n            data.facebookId ||\n            data.id ||\n            \"\",\n\n          // Facebook post URL\n          post_url:\n            actualPost.url ||\n            data.url ||\n            data.topLevelUrl ||\n            \"\",\n\n          // Facebook post text\n          post_text:\n            actualPost.text ||\n            data.text ||\n            data.message ||\n            \"\",\n\n          // Post date\n          post_date:\n            actualPost.time ||\n            data.time ||\n            actualPost.date ||\n            data.date ||\n            \"\",\n\n          // ONLY ONE PHOTO PER POST\n          photos\n        };\n      })\n    }\n  }\n];"
+      },
+      "id": "92cae0da-05ac-47ad-a52d-d23ab15f3ae2",
+      "name": "Organize",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        384,
+        16
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ==================================================\n// GET ALL SUCCESSFUL IMAGE ANALYSES\n// These come from Merge 2\n// ==================================================\n\nconst analyzedImages = $input.all();\n\n\n// ==================================================\n// GET ORIGINAL POSTS\n// ==================================================\n\nconst allPosts = $('Organize').first().json.posts;\n\n\n// ==================================================\n// GROUP IMAGE ANALYSES BY POST\n// ==================================================\n\nconst analysesByPost = {};\n\nfor (const analysisResult of analyzedImages) {\n\n  // Metadata added by the Code nodes after\n  // each successful image analyzer\n  const postNumber =\n    analysisResult.json.post_number;\n\n  const imageNumber =\n    analysisResult.json.image_number;\n\n  // vision model analysis text\n  const imageText =\n    analysisResult.json.analysis || \"\";\n\n\n  // Skip invalid results\n  if (\n    postNumber === undefined ||\n    postNumber === null\n  ) {\n    continue;\n  }\n\n\n  // Create the post group if it does not exist\n  if (!analysesByPost[postNumber]) {\n\n    analysesByPost[postNumber] = [];\n\n  }\n\n\n  // Add this image analysis to its correct post\n  analysesByPost[postNumber].push({\n\n    image_number:\n      imageNumber,\n\n    analysis:\n      imageText\n\n  });\n\n}\n\n\n// ==================================================\n// BUILD TEXT ANALYSIS\n// This contains the ORIGINAL Facebook post information\n// ==================================================\n\nconst textAnalysis = allPosts.map(post => ({\n\n  post_number:\n    post.post_number,\n\n  post_date:\n    post.post_date ||\n    \"Not available\",\n\n  post_url:\n    post.post_url ||\n    \"Not available\",\n\n  post_text:\n    post.post_text ||\n    \"No post text available\"\n\n}));\n\n\n// ==================================================\n// BUILD IMAGE ANALYSIS\n// This attaches Gemini results to the correct post\n// ==================================================\n\nconst imageAnalysis = allPosts.map(post => {\n\n  const imageAnalyses =\n    analysesByPost[post.post_number] || [];\n\n\n  return {\n\n    post_number:\n      post.post_number,\n\n\n    images:\n\n      imageAnalyses.length > 0\n\n        ? imageAnalyses\n\n        : [\n            {\n              image_number:\n                null,\n\n              analysis:\n                \"No image analysis available\"\n            }\n          ]\n\n  };\n\n});\n\n\n// ==================================================\n// RETURN FINAL COMPILED DATA\n// ==================================================\n\nreturn [\n  {\n    json: {\n\n      // Original Facebook post text/data\n      text_analysis:\n        textAnalysis,\n\n\n      // Gemini results from ALL 3 analyzers\n      image_analysis:\n        imageAnalysis\n\n    }\n  }\n];"
+      },
+      "id": "780388ef-c82c-4789-8f75-549f0585e0e6",
+      "name": "Compile all text",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2096,
+        384
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=You are monitoring a power utility's Facebook posts.\n\nYou will receive ALL Facebook posts together with the vision model's reading of their images.\n\nYour only job is to determine whether YOUR_FEEDER (YOUR_CODE) has a scheduled power interruption TODAY or TOMORROW.\n\nIMPORTANT RULES:\n\n1. Analyze ALL posts and ALL image analyses before making your decision.\n\n2. ONLY match these names:\n\n* YOUR_FEEDER\n* YOUR_CODE\n\n3. DO NOT match any other feeder. A code that merely contains yours is a different feeder.\n\n4. The Facebook post publication date is NOT necessarily the scheduled power interruption date. Look for the actual scheduled date.\n\n5. The feeder and its outage time must belong to the same schedule entry.\n\n6. ONLY return alert=true if the scheduled interruption is TODAY or TOMORROW.\n\n7. Ignore:\n\n* past schedules\n* schedules after tomorrow\n* restoration notices\n* unrelated announcements\n* schedules for other feeders\n* your feeder's schedules occurring TODAY if the current time is 1 hour or more after the scheduled end_time\n\nIf your feeder's schedule has no explicit end_time, do NOT ignore it because of a missing end_time.\n\n8. Never invent missing information.\n\n9. Always extract the scheduled_date, start_time, and end_time whenever they are explicitly available for the same schedule entry.\n\n10. If an explicit end_time is available in the Facebook post text or image analysis for YOUR_CODE, return it. Do not leave end_time blank if an explicit end time is available.\n\n11. The start_time and end_time must belong to the same schedule entry. Never use a time belonging to another feeder.\n\n12. If YOUR_CODE has no explicitly stated end_time, return end_time as an empty string. A missing end_time does NOT make the schedule invalid and does NOT automatically mean alert=false.\n\nCURRENT DATE AND TIME:\n\n{{ $now.toFormat(\"MMMM d, yyyy h:mm a\") }}\n\nTODAY:\n\n{{ $now.toFormat(\"MMMM d, yyyy\") }}\n\nTOMORROW:\n\n{{ $now.plus({ days: 1 }).toFormat(\"MMMM d, yyyy\") }}\n\nReturn ONLY valid JSON.\n\nIf YOUR_CODE has a scheduled interruption TODAY or TOMORROW:\n\n{\n\"alert\": true,\n\"scheduled_date\": \"\",\n\"start_time\": \"\",\n\"end_time\": \"\",\n\"source_post_url\": \"\"\n}\n\nIf YOUR_CODE does NOT have a scheduled interruption TODAY or TOMORROW:\n\n{\n\"alert\": false,\n\"scheduled_date\": \"\",\n\"start_time\": \"\",\n\"end_time\": \"\",\n\"source_post_url\": \"\"\n}\n\nFACEBOOK POST TEXT:\n\n{{ JSON.stringify($json.text_analysis, null, 2) }}\n\nIMAGE ANALYSES:\n\n{{ JSON.stringify($json.image_analysis, null, 2) }}\n",
+        "batching": {}
+      },
+      "id": "e76ac51a-285e-4ff6-8556-32edb01c27be",
+      "name": "Basic LLM Chain",
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.9,
+      "position": [
+        2304,
+        384
+      ],
+      "retryOnFail": true,
+      "maxTries": 5,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "id": "44b4723d-4f9e-48ba-97f9-156b021e276d",
+      "name": "Google Gemini Chat Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1.1,
+      "position": [
+        2304,
+        576
+      ]
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [
+        1696,
+        128
+      ],
+      "id": "ce5817e9-880c-457b-b24a-ada026456c9e",
+      "name": "Merge 1"
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [
+        1888,
+        384
+      ],
+      "id": "16d99d49-819e-446d-bdf4-ab05d580ca9f",
+      "name": "Merge 2"
+    },
+    {
+      "parameters": {
+        "url": "={{ $('Url to Binary 1').all()[$itemIndex].json.image_url }}",
+        "options": {}
+      },
+      "id": "68551c97-55bd-4752-a433-4c7b6a7d0fab",
+      "name": "Url to Binary 2",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        1008,
+        272
+      ]
+    },
+    {
+      "parameters": {
+        "url": "={{ $('Url to Binary 1').all()[$itemIndex].json.image_url }}",
+        "options": {}
+      },
+      "id": "4623cbba-5433-43d4-a656-ba7ce7c14504",
+      "name": "Url to Binary 3",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        1008,
+        512
+      ]
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.image_url }}",
+        "options": {}
+      },
+      "id": "7e3cd542-7c0e-402b-807e-6945baf99cfc",
+      "name": "Url to Binary 1",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        1008,
+        16
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "Run actor and get dataset",
+        "actorId": {
+          "__rl": true,
+          "value": "KoJrdxJCTtpon81KY",
+          "mode": "list",
+          "cachedResultName": "Facebook Posts Scraper (apify/facebook-posts-scraper)",
+          "cachedResultUrl": "https://console.apify.com/actors/KoJrdxJCTtpon81KY/input"
+        },
+        "customBody": "{\n    \"captionText\": false,\n    \"resultsLimit\": 3,\n    \"startUrls\": [\n        {\n            \"url\": \"https://www.facebook.com/YOUR_PROVIDER_PAGE/\"\n        }\n    ]\n}",
+        "timeout": {},
+        "build": "latest",
+        "authentication": "apifyOAuth2Api"
+      },
+      "id": "61ca0b8c-e3e3-46cf-8385-121785a9b293",
+      "name": "Get Provider Posts",
+      "type": "@apify/n8n-nodes-apify.apify",
+      "typeVersion": 1,
+      "position": [
+        192,
+        16
+      ]
+    },
+    {
+      "parameters": {
+        "fieldToSplitOut": "posts",
+        "include": "allOtherFields",
+        "options": {}
+      },
+      "id": "78fd1472-dc44-4a95-a0f8-a7a75ebca6fe",
+      "name": "Split into Items",
+      "type": "n8n-nodes-base.splitOut",
+      "typeVersion": 1,
+      "position": [
+        560,
+        16
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "return $input.all().flatMap(item => {\n  const post = item.json.posts;\n\n  // Skip posts with no images\n  if (!post.photos || post.photos.length === 0) {\n    return [];\n  }\n\n  // Analyze a maximum of # images per post\n  const photosToAnalyze = post.photos.slice(0, 1);\n\n  return photosToAnalyze.map((photo, index) => ({\n    json: {\n      post_number: post.post_number,\n      post_id: post.post_id,\n      post_url: post.post_url,\n      post_text: post.post_text,\n      post_date: post.post_date,\n\n      image_number: index + 1,\n      image_url: photo.image_url,\n    }\n  }));\n});"
+      },
+      "id": "07a617ae-22a5-46ca-834b-4911da0c7908",
+      "name": "Prepare Images for Analysis",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        768,
+        16
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "image",
+        "operation": "analyze",
+        "modelId": {
+          "__rl": true,
+          "value": "models/gemini-3.6-flash",
+          "mode": "list",
+          "cachedResultName": "Gemini 3.6 Flash",
+          "cachedResultUrl": ""
+        },
+        "text": "Extract all readable text from this image.\n\nPreserve the wording, numbers, dates, times, feeder names/numbers, and affected-area names as accurately as possible.\n\nDo not summarize, interpret, or make assumptions.\nDo not add information that is not visible in the image.\n\nReturn only the extracted text as plain text.",
+        "inputType": "={{ $json.image_url }}",
+        "options": {}
+      },
+      "id": "a823d5ad-7053-4bff-8fbd-77f9e9fac41d",
+      "name": "Analyze an image 2",
+      "type": "@n8n/n8n-nodes-langchain.googleGemini",
+      "typeVersion": 1.2,
+      "position": [
+        1248,
+        272
+      ],
+      "alwaysOutputData": false,
+      "retryOnFail": false,
+      "maxTries": 5,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "resource": "image",
+        "operation": "analyze",
+        "modelId": {
+          "__rl": true,
+          "value": "models/gemini-3.6-flash",
+          "mode": "list",
+          "cachedResultName": "Gemini 3.6 Flash",
+          "cachedResultUrl": ""
+        },
+        "text": "Extract all readable text from this image.\n\nPreserve the wording, numbers, dates, times, feeder names/numbers, and affected-area names as accurately as possible.\n\nDo not summarize, interpret, or make assumptions.\nDo not add information that is not visible in the image.\n\nReturn only the extracted text as plain text.",
+        "inputType": "={{ $json.image_url }}",
+        "options": {}
+      },
+      "id": "1ac590a4-29d7-470f-96d2-1b29614e1339",
+      "name": "Analyze an image 1",
+      "type": "@n8n/n8n-nodes-langchain.googleGemini",
+      "typeVersion": 1.2,
+      "position": [
+        1232,
+        16
+      ],
+      "alwaysOutputData": false,
+      "retryOnFail": false,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "resource": "image",
+        "operation": "analyze",
+        "modelId": {
+          "__rl": true,
+          "value": "models/gemini-3.6-flash",
+          "mode": "list",
+          "cachedResultName": "Gemini 3.6 Flash",
+          "cachedResultUrl": ""
+        },
+        "text": "Extract all readable text from this image.\n\nPreserve the wording, numbers, dates, times, feeder names/numbers, and affected-area names as accurately as possible.\n\nDo not summarize, interpret, or make assumptions.\nDo not add information that is not visible in the image.\n\nReturn only the extracted text as plain text.",
+        "inputType": "={{ $json.image_url }}",
+        "options": {}
+      },
+      "id": "2358514f-5048-486f-939c-caa36bb14303",
+      "name": "Analyze an image 3",
+      "type": "@n8n/n8n-nodes-langchain.googleGemini",
+      "typeVersion": 1.2,
+      "position": [
+        1248,
+        512
+      ],
+      "alwaysOutputData": false,
+      "retryOnFail": true,
+      "maxTries": 5,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "jsCode": "const analysisText =\n  $json.content?.parts?.[0]?.text || \"\";\n\nconst original =\n  $('Url to Binary 1').item.json;\n\nreturn [\n  {\n    json: {\n      post_number: original.post_number,\n      image_number: original.image_number,\n      image_url: original.image_url,\n      analysis: analysisText\n    }\n  }\n];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1472,
+        0
+      ],
+      "id": "c18205ad-b32f-42be-afa9-35d82d4d384a",
+      "name": "Attach Metadata 1"
+    },
+    {
+      "parameters": {
+        "jsCode": "const analysisText =\n  $json.content?.parts?.[0]?.text || \"\";\n\nconst original =\n  $('Url to Binary 2').item.json;\n\nreturn [\n  {\n    json: {\n      post_number: original.post_number,\n      image_number: original.image_number,\n      image_url: original.image_url,\n      analysis: analysisText\n    }\n  }\n];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1472,
+        256
+      ],
+      "id": "e2533b02-e6ba-4ebf-8b27-1c414b1dfdf5",
+      "name": "Attach Metadata 2"
+    },
+    {
+      "parameters": {
+        "jsCode": "const analysisText =\n  $json.content?.parts?.[0]?.text || \"\";\n\nconst original =\n  $('Url to Binary 3').item.json;\n\nreturn [\n  {\n    json: {\n      post_number: original.post_number,\n      image_number: original.image_number,\n      image_url: original.image_url,\n      analysis: analysisText\n    }\n  }\n];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1472,
+        512
+      ],
+      "id": "d2bfd189-acb4-4ad2-b91c-fe80c9668845",
+      "name": "Attach Metadata 3"
+    },
+    {
+      "parameters": {
+        "jsCode": "let text = $json.text;\n\n// Remove markdown code fences if Gemini adds them\ntext = text\n  .replace(/```json/gi, '')\n  .replace(/```/g, '')\n  .trim();\n\nconst result = JSON.parse(text);\n\nreturn [\n  {\n    json: result\n  }\n];"
+      },
+      "id": "10c732fb-e363-401c-8c24-b5fe9b7f7aad",
+      "name": "Text to Json",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2640,
+        384
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "id": "89066e34-f25d-4a68-8259-acf83400f4f3",
+              "leftValue": "={{ $json.alert }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "5787cb63-108d-408f-9097-0027030479c8",
+      "name": "If There is Power Outage",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        2832,
+        384
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "guildId": {
+          "__rl": true,
+          "value": "YOUR_DISCORD_GUILD_ID",
+          "mode": "id"
+        },
+        "channelId": {
+          "__rl": true,
+          "value": "YOUR_DISCORD_CHANNEL_ID",
+          "mode": "id"
+        },
+        "content": "=@everyone\n🚨 POWER OUTAGE ALERT\n\n⚡ Feeder: YOUR_FEEDER (YOUR_CODE)\n📅 Date: {{ $('Text to Json').item.json.scheduled_date }}\n🕐 Time: {{ $('Text to Json').item.json.start_time }} – {{ $('Text to Json').item.json.end_time }}\n\n🔗 Source:\n{{ $('Text to Json').item.json.source_post_url }}",
+        "options": {}
+      },
+      "id": "1a068558-f4cf-47e6-b02e-510191a215c7",
+      "name": "Send a message",
+      "type": "n8n-nodes-base.discord",
+      "typeVersion": 2,
+      "position": [
+        3584,
+        352
+      ]
+    },
+    {
+      "parameters": {
+        "calendar": {
+          "__rl": true,
+          "value": "YOUR_CALENDAR_ID",
+          "mode": "id"
+        },
+        "start": "={{ DateTime.fromFormat($('If There is Power Outage').item.json.scheduled_date + ' ' + $('If There is Power Outage').item.json.start_time, 'MMMM d, yyyy h:mm a', { zone: 'Asia/Manila' }).toISO() }}",
+        "end": "={{ DateTime.fromFormat($('If There is Power Outage').item.json.scheduled_date + ' ' + $('If There is Power Outage').item.json.end_time, 'MMMM d, yyyy h:mm a', { zone: 'Asia/Manila' }).toISO() }}",
+        "additionalFields": {
+          "allday": "no",
+          "summary": "Power Outage - YOUR_FEEDER"
+        }
+      },
+      "type": "n8n-nodes-base.googleCalendar",
+      "typeVersion": 1.3,
+      "position": [
+        3312,
+        576
+      ],
+      "id": "d862145f-516b-416e-a461-95b7b7c5f9fc",
+      "name": "Create the power outage schedule"
+    },
+    {
+      "parameters": {
+        "operation": "getAll",
+        "calendar": {
+          "__rl": true,
+          "value": "YOUR_CALENDAR_ID",
+          "mode": "id"
+        },
+        "timeMin": "={{ DateTime.fromFormat($json.scheduled_date + ' ' + $json.start_time, 'MMMM d, yyyy h:mm a', { zone: 'Asia/Manila' }).toISO() }}",
+        "timeMax": "={{ DateTime.fromFormat($json.scheduled_date + ' ' + $json.end_time, 'MMMM d, yyyy h:mm a', { zone: 'Asia/Manila' }).toISO() }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleCalendar",
+      "typeVersion": 1.3,
+      "position": [
+        3072,
+        368
+      ],
+      "id": "ec1598de-d859-4053-91d0-8589c8cab200",
+      "name": "Look for schedules",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "id": "acd38407-61e3-4e9c-8951-befe986b6961",
+              "leftValue": "={{ $json.id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notExists",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        3312,
+        368
+      ],
+      "id": "71ddd428-4adb-41f0-bcc7-c2a09842ec25",
+      "name": "If Schedule does not exist yet"
+    },
+    {
+      "parameters": {
+        "content": "## Configure before activating\n\nImport, then set these six values:\n\n* YOUR_PROVIDER_PAGE — Apify start URL\n* YOUR_DISCORD_GUILD_ID\n* YOUR_DISCORD_CHANNEL_ID\n* YOUR_CALENDAR_ID\n* YOUR_FEEDER and YOUR_CODE — prompt, Discord message, calendar title\n\nPick credentials for each node. See setup/runbook.md.",
+        "height": 300,
+        "width": 340,
+        "color": 4
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -420,
+        -124
+      ],
+      "id": "configure-before-activating",
+      "name": "Configure before activating"
+    }
+  ],
+  "connections": {
+    "Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "Get Provider Posts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Organize": {
+      "main": [
+        [
+          {
+            "node": "Split into Items",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compile all text": {
+      "main": [
+        [
+          {
+            "node": "Basic LLM Chain",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Basic LLM Chain": {
+      "main": [
+        [
+          {
+            "node": "Text to Json",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google Gemini Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Basic LLM Chain",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge 1": {
+      "main": [
+        [
+          {
+            "node": "Merge 2",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge 2": {
+      "main": [
+        [
+          {
+            "node": "Compile all text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Url to Binary 2": {
+      "main": [
+        [
+          {
+            "node": "Analyze an image 2",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Url to Binary 3": {
+      "main": [
+        [
+          {
+            "node": "Analyze an image 3",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Url to Binary 1": {
+      "main": [
+        [
+          {
+            "node": "Analyze an image 1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Provider Posts": {
+      "main": [
+        [
+          {
+            "node": "Organize",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split into Items": {
+      "main": [
+        [
+          {
+            "node": "Prepare Images for Analysis",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Images for Analysis": {
+      "main": [
+        [
+          {
+            "node": "Url to Binary 1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Analyze an image 2": {
+      "main": [
+        [
+          {
+            "node": "Attach Metadata 2",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Url to Binary 3",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Analyze an image 1": {
+      "main": [
+        [
+          {
+            "node": "Attach Metadata 1",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Url to Binary 2",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Analyze an image 3": {
+      "main": [
+        [
+          {
+            "node": "Attach Metadata 3",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Attach Metadata 1": {
+      "main": [
+        [
+          {
+            "node": "Merge 1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Attach Metadata 2": {
+      "main": [
+        [
+          {
+            "node": "Merge 1",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Attach Metadata 3": {
+      "main": [
+        [
+          {
+            "node": "Merge 2",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Text to Json": {
+      "main": [
+        [
+          {
+            "node": "If There is Power Outage",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If There is Power Outage": {
+      "main": [
+        [
+          {
+            "node": "Look for schedules",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Look for schedules": {
+      "main": [
+        [
+          {
+            "node": "If Schedule does not exist yet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Schedule does not exist yet": {
+      "main": [
+        [
+          {
+            "node": "Send a message",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Create the power outage schedule",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "tags": []
+}
